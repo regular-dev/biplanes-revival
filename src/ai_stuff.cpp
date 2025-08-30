@@ -19,6 +19,7 @@
 */
 
 #include <include/ai_stuff.hpp>
+#include <include/ai_patterns.hpp>
 #include <include/biplanes.hpp>
 #include <include/controls.hpp>
 #include <include/sdl.hpp>
@@ -546,6 +547,8 @@ class AiStatePlane : public AiState
 {
 protected:
   AiOscillationFixer mOscillationFixer {};
+  AiPatternTracker mPatternTracker {};
+  AiPersonality mPersonality {};
 
 
 public:
@@ -565,6 +568,8 @@ AiStatePlane::AiStatePlane(
 {
   mInterestMap = {constants::plane::directionCount};
   mDangerMap = {constants::plane::directionCount};
+
+  mPersonality.updateBasedOnDifficulty(gameState().botDifficulty);
 
   constexpr auto ReactionTimeToWeights = &AiTemperature::Weights::FromTime;
 
@@ -639,6 +644,9 @@ AiStatePlane::update(
     for ( auto& [action, temperature] : mActions )
       temperature.set(0.f);
 
+    if ( self.isDead() == true )
+      mPatternTracker.reset();
+
     return;
   }
 
@@ -648,6 +656,36 @@ AiStatePlane::update(
 
   mInterestMap.reinit();
   mDangerMap.reinit();
+
+  // Update pattern tracker
+  mPatternTracker.update(self, opponent);
+
+  // Update personality based on current difficulty
+  mPersonality.updateBasedOnDifficulty(botDifficulty);
+
+  // Calculate positions and distances to opponent in advance
+  const SDL_Vector pos {self.x(), self.y()};
+  const SDL_Vector opponentPos {opponent.pilot.x(), opponent.pilot.y()};
+
+  const SDL_Vector opponentPosL = opponentPos - SDL_Vector{1.f, 0.f};
+  const SDL_Vector opponentPosR = opponentPos + SDL_Vector{1.f, 0.f};
+
+  const auto opponentDistance  = get_distance_between_points(pos, opponentPos);
+  const auto opponentDistanceL = get_distance_between_points(pos, opponentPosL);
+  const auto opponentDistanceR = get_distance_between_points(pos, opponentPosR);
+
+  std::multimap <float, SDL_Vector> opponentPositionsSorted
+  {
+    {opponentDistance, opponentPos},
+    {opponentDistanceL, opponentPosL},
+    {opponentDistanceR, opponentPosR},
+  };
+  opponentPositionsSorted.erase(--opponentPositionsSorted.end());
+
+  const auto [opponentShortestDistance, opponentShortestPos] =
+    *opponentPositionsSorted.begin();
+
+
 
   const auto speed = 0.5f * std::clamp(
     self.speed() * constants::tickRate,
@@ -813,29 +851,6 @@ AiStatePlane::update(
 
   std::vector <AiAction> actions {};
 
-  const SDL_Vector pos {self.x(), self.y()};
-  const SDL_Vector opponentPos {opponent.pilot.x(), opponent.pilot.y()};
-
-  const SDL_Vector opponentPosL = opponentPos - SDL_Vector{1.f, 0.f};
-  const SDL_Vector opponentPosR = opponentPos + SDL_Vector{1.f, 0.f};
-
-  const auto opponentDistance  = get_distance_between_points(pos, opponentPos);
-  const auto opponentDistanceL = get_distance_between_points(pos, opponentPosL);
-  const auto opponentDistanceR = get_distance_between_points(pos, opponentPosR);
-
-
-  std::multimap <float, SDL_Vector> opponentPositionsSorted
-  {
-    {opponentDistance, opponentPos},
-    {opponentDistanceL, opponentPosL},
-    {opponentDistanceR, opponentPosR},
-  };
-  opponentPositionsSorted.erase(--opponentPositionsSorted.end());
-
-
-  const auto [opponentShortestDistance, opponentShortestPos] =
-    *opponentPositionsSorted.begin();
-
   const auto dirToOpponentAbsolute = get_angle_to_point(
     pos, opponentShortestPos );
 
@@ -856,28 +871,39 @@ AiStatePlane::update(
 
 
   if ( opponent.isDead() == false )
-    for ( const auto& [distance, position] : opponentPositionsSorted )
+  {
+    // Advanced pattern recognition and response system
+    // This system detects when AI is stuck in circular pursuit and responds appropriately
+    
+    // Check if we're stuck in circular pursuit or stale pattern
+    const bool shouldUseInterceptStrategy = 
+      mPatternTracker.isCircularPattern() || 
+      mPatternTracker.isStalePursuit();
+
+    // Check if we should break out of circular pattern
+    // This applies to ALL difficulty levels to prevent infinite loops
+    const bool shouldBreakPattern = mPatternTracker.shouldBreakCircularPattern(self, opponent);
+
+    if ( shouldUseInterceptStrategy && !shouldBreakPattern )
     {
-      const auto dirToTargetAbsolute = get_angle_to_point(
-        pos, position );
+      // Pattern detected but not breaking - use normal pursuit with enhanced positioning
+      const auto dirToOpponentAbsolute = get_angle_to_point(pos, {opponent.x(), opponent.y()});
+      const auto dirToOpponentRelative = get_angle_relative(self.dir(), dirToOpponentAbsolute);
 
-      const auto dirToTargetRelative = get_angle_relative(
-        self.dir(), dirToTargetAbsolute );
-
+      // Enhanced shooting logic with personality-based accuracy
       const auto bulletOffset = self.bulletSpawnOffset();
-
-      const float aimCone =
+      const float baseAimCone = 
         botDifficulty == DIFFICULTY::EASY
           ? constants::ai::aimConeEasy
           : constants::ai::aimConeDefault;
 
+      // Personality affects aim accuracy - higher prediction weight = better aim
+      const float aimCone = mPersonality.getModifiedAimCone(baseAimCone);
+
+      const bool willBulletHit = std::abs(dirToOpponentRelative) <= plane::pitchStep * aimCone;
       const bool canHitInstantly = opponent.isHit(
         self.x() + bulletOffset.x,
-        self.y() + bulletOffset.y ) &&
-          botDifficulty > DIFFICULTY::EASY;
-
-      const bool willBulletHit =
-        std::abs(dirToTargetRelative) <= plane::pitchStep * aimCone;
+        self.y() + bulletOffset.y ) && botDifficulty > DIFFICULTY::EASY;
 
       if ( willBulletHit == true || canHitInstantly == true )
       {
@@ -885,20 +911,100 @@ AiStatePlane::update(
           actions.push_back(AiAction::Shoot);
       }
 
-      const size_t dirIndex = std::round(dirToTargetAbsolute / plane::pitchStep);
+      // Set interest to opponent's current position (normal pursuit behavior)
+      const size_t opponentDirIndex = std::round(dirToOpponentAbsolute / plane::pitchStep);
+      const auto distanceToOpponent = get_distance_between_points(pos, {opponent.x(), opponent.y()});
+      mInterestMap[opponentDirIndex % mInterestMap.size()] = distanceToOpponent;
 
-      if ( isOpponentBehind == true &&
-           opponent.y() > self.y() &&
-           opponent.speed() < plane::maxSpeedBase )
+      // For high difficulty levels, add tactical positioning interest points
+      // This helps AI find better angles for attack
+      if ( botDifficulty >= DIFFICULTY::HARD )
       {
-        mInterestMap[5] = 0.01f;
-        mInterestMap[11] = 0.01f;
+        // Add interest in perpendicular directions for tactical positioning
+        const auto perpDir1 = dirToOpponentAbsolute + 45.0f;
+        const auto perpDir2 = dirToOpponentAbsolute - 45.0f;
 
-        continue;
+        const size_t perpDirIndex1 = std::round(perpDir1 / plane::pitchStep);
+        const size_t perpDirIndex2 = std::round(perpDir2 / plane::pitchStep);
+
+        mInterestMap[perpDirIndex1 % mInterestMap.size()] = distanceToOpponent * 0.3f;
+        mInterestMap[perpDirIndex2 % mInterestMap.size()] = distanceToOpponent * 0.3f;
       }
-
-      mInterestMap[dirIndex % mInterestMap.size()] = distance;
     }
+    else if (shouldBreakPattern)
+    {
+      // Pattern breaking strategy - force AI to change course
+      // This prevents infinite circular pursuit loops
+      const auto dirToOpponent = get_angle_to_point(pos, {opponent.x(), opponent.y()});
+      const auto oppositeDir = dirToOpponent + 180.0f;
+
+      // Create strong interest in opposite direction to break the pattern
+      const size_t oppositeDirIndex = std::round(oppositeDir / plane::pitchStep);
+      mInterestMap[oppositeDirIndex % mInterestMap.size()] = 2.0f; 
+
+      // Add interest in perpendicular directions for escape options
+      const size_t perpDir1Index = std::round((oppositeDir + 90.0f) / plane::pitchStep);
+      const size_t perpDir2Index = std::round((oppositeDir - 90.0f) / plane::pitchStep);
+      mInterestMap[perpDir1Index % mInterestMap.size()] = 1.2f;
+      mInterestMap[perpDir2Index % mInterestMap.size()] = 1.2f;
+
+      // Clear interest in opponent's direction to force pattern break
+      const size_t opponentDirIndex = std::round(dirToOpponent / plane::pitchStep);
+      mInterestMap[opponentDirIndex % mInterestMap.size()] = 0.0f;
+
+      // Pattern break cooldown prevents immediate return to pattern
+      // This is handled automatically by the pattern tracker
+    }
+    else
+    {
+      // Normal pursuit logic
+      for ( const auto& [distance, position] : opponentPositionsSorted )
+      {
+        const auto dirToTargetAbsolute = get_angle_to_point(
+          pos, position );
+
+        const auto dirToTargetRelative = get_angle_relative(
+          self.dir(), dirToTargetAbsolute );
+
+        const auto bulletOffset = self.bulletSpawnOffset();
+
+        const float baseAimCone =
+          botDifficulty == DIFFICULTY::EASY
+            ? constants::ai::aimConeEasy
+            : constants::ai::aimConeDefault;
+
+        const float aimCone = mPersonality.getModifiedAimCone(baseAimCone);
+
+        const bool canHitInstantly = opponent.isHit(
+          self.x() + bulletOffset.x,
+          self.y() + bulletOffset.y ) &&
+            botDifficulty > DIFFICULTY::EASY;
+
+        const bool willBulletHit =
+          std::abs(dirToTargetRelative) <= plane::pitchStep * aimCone;
+
+        if ( willBulletHit == true || canHitInstantly == true )
+        {
+          if ( opponent.hasJumped() == false || botDifficulty > DIFFICULTY::EASY )
+            actions.push_back(AiAction::Shoot);
+        }
+
+        const size_t dirIndex = std::round(dirToTargetAbsolute / plane::pitchStep);
+
+        if ( isOpponentBehind == true &&
+             opponent.y() > self.y() &&
+             opponent.speed() < plane::maxSpeedBase )
+        {
+          mInterestMap[5] = 0.01f;
+          mInterestMap[11] = 0.01f;
+
+          continue;
+        }
+
+        mInterestMap[dirIndex % mInterestMap.size()] = distance;
+      }
+    }
+  }
 
 
   const auto maxDanger = SDL_Vector{plane::maxSpeedBoosted, plane::maxSpeedBoosted}.length();
@@ -926,12 +1032,47 @@ AiStatePlane::update(
   }
 
 
+
+  // Personality-based strategy application
+  // This system modifies AI behavior based on personality traits and tactical situation
+  if ( mPersonality.shouldUseDefensiveStrategy(self, opponent) )
+  {
+    // Defensive strategy: create danger zone around opponent to avoid engagement
+    // Used when AI has low health, opponent is stronger, or personality is defensive
+    const auto dirToOpponentAbsolute = get_angle_to_point(pos, opponentShortestPos);
+    const size_t opponentDirIndex = std::round(dirToOpponentAbsolute / plane::pitchStep);
+
+    // Create wide danger zone (7 directions) around opponent
+    // Danger strength inversely proportional to aggressiveness
+    for ( int i = -3; i <= 3; ++i )
+    {
+      const size_t dangerIndex = (opponentDirIndex + i + mDangerMap.size()) % mDangerMap.size();
+      mDangerMap[dangerIndex] += 0.4f * (1.0f - mPersonality.aggressiveness);
+    }
+  }
+  else if ( mPersonality.shouldUseAggressiveStrategy(self, opponent) )
+  {
+    // Aggressive strategy: create interest zone around opponent to encourage engagement
+    // Used when AI has health advantage, is close to opponent, or personality is aggressive
+    const auto dirToOpponentAbsolute = get_angle_to_point(pos, opponentShortestPos);
+    const size_t opponentDirIndex = std::round(dirToOpponentAbsolute / plane::pitchStep);
+
+    // Create focused interest zone (3 directions) around opponent
+    // Interest strength proportional to aggressiveness
+    for ( int i = -1; i <= 1; ++i )
+    {
+      const size_t interestIndex = (opponentDirIndex + i + mInterestMap.size()) % mInterestMap.size();
+      mInterestMap[interestIndex] += 0.3f * mPersonality.aggressiveness;
+    }
+  }
+
+
   const bool shouldClimb =
     opponent.isDead() == true ||
     opponent.protectionRemainder() >= 0.5f * plane::spawnProtectionCooldown;
 
   const bool shouldRescue =
-    botDifficulty > DIFFICULTY::EASY &&
+            botDifficulty > DIFFICULTY::EASY &&
     self.hp() < plane::maxHp &&
     (opponent.isDead() == true || opponent.hasJumped() == true);
 
