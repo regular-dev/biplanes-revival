@@ -52,6 +52,8 @@ struct AiPatternTracker
   bool isStalePursuit() const;
   bool shouldBreakCircularPattern(const Plane& self, const Plane& opponent) const;
   void reset();
+  SDL_Vector getLastOpponentPosition() const { return mLastOpponentPosition; }
+  const std::vector<SDL_Vector>& getRecentPositions() const { return mRecentPositions; }
 };
 
 // Structure for defining bot "personality"

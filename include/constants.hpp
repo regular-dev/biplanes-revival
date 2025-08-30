@@ -385,8 +385,9 @@ namespace constants
     static constexpr float aimConeEasy {2.f};
     static constexpr float shootCooldownEasy {2.f * plane::shootCooldown};
 
-    static constexpr float circularPatternThreshold {0.2f};
-    static constexpr float stalePursuitThreshold {4.0f};
+    static constexpr float circularPatternThreshold {0.23f};
+    static constexpr float stalePursuitThreshold {3.0f};
+    static constexpr float movementPredictionTime {0.15f};
 
     namespace debug
     {

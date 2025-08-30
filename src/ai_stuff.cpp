@@ -94,6 +94,72 @@ isPlaneStalling(
   return plane.y() >= constants::plane::groundCollision - gravity;
 }
 
+// Enhanced shooting logic with movement prediction
+static bool
+shouldShootWithPrediction(
+  const Plane& self,
+  const Plane& opponent,
+  const SDL_Vector& pos,
+  const float dirToTargetRelative,
+  const DIFFICULTY::DIFFICULTY botDifficulty,
+  const AiPersonality& personality,
+  const AiPatternTracker& patternTracker )
+{
+  namespace plane = constants::plane;
+  const auto bulletOffset = self.bulletSpawnOffset();
+  const float baseAimCone = 
+    botDifficulty == DIFFICULTY::EASY
+      ? constants::ai::aimConeEasy
+      : constants::ai::aimConeDefault;
+
+  // Personality affects aim accuracy - higher prediction weight = better aim
+  const float aimCone = personality.getModifiedAimCone(baseAimCone);
+
+  // Calculate movement prediction for better accuracy
+  const auto opponentVelocity = SDL_Vector{
+    opponent.x() - patternTracker.getLastOpponentPosition().x,
+    opponent.y() - patternTracker.getLastOpponentPosition().y
+  };
+  
+  // Enhanced prediction using multiple points
+  const float predictionTime = constants::ai::movementPredictionTime;
+  
+  // Linear prediction (current velocity)
+  const auto linearPredictedPos = SDL_Vector{
+    opponent.x() + opponentVelocity.x * predictionTime,
+    opponent.y() + opponentVelocity.y * predictionTime
+  };
+  
+  // Lead prediction (aim ahead based on opponent's direction)
+  const auto leadPredictedPos = SDL_Vector{
+    opponent.x() + opponentVelocity.x * predictionTime * 1.5f,
+    opponent.y() + opponentVelocity.y * predictionTime * 1.5f
+  };
+  
+  // Calculate angles to both predicted positions
+  const auto dirToLinearPredictedAbsolute = get_angle_to_point(pos, linearPredictedPos);
+  const auto dirToLinearPredictedRelative = get_angle_relative(self.dir(), dirToLinearPredictedAbsolute);
+  
+  const auto dirToLeadPredictedAbsolute = get_angle_to_point(pos, leadPredictedPos);
+  const auto dirToLeadPredictedRelative = get_angle_relative(self.dir(), dirToLeadPredictedAbsolute);
+  
+  // Use current position and both predictions for better accuracy
+  const bool willHitCurrent = std::abs(dirToTargetRelative) <= plane::pitchStep * aimCone;
+  const bool willHitLinearPredicted = std::abs(dirToLinearPredictedRelative) <= plane::pitchStep * aimCone * 1.1f;
+  const bool willHitLeadPredicted = std::abs(dirToLeadPredictedRelative) <= plane::pitchStep * aimCone * 1.3f;
+  const bool canHitInstantly = opponent.isHit(
+    self.x() + bulletOffset.x,
+    self.y() + bulletOffset.y ) && botDifficulty > DIFFICULTY::EASY;
+
+  if ( willHitCurrent == true || willHitLinearPredicted == true || willHitLeadPredicted == true || canHitInstantly == true )
+  {
+    if ( opponent.hasJumped() == false || botDifficulty > DIFFICULTY::EASY )
+      return true;
+  }
+  
+  return false;
+}
+
 static bool
 isOpponentCloseBehind(
   const Plane& opponent,
@@ -890,25 +956,10 @@ AiStatePlane::update(
       const auto dirToOpponentAbsolute = get_angle_to_point(pos, {opponent.x(), opponent.y()});
       const auto dirToOpponentRelative = get_angle_relative(self.dir(), dirToOpponentAbsolute);
 
-      // Enhanced shooting logic with personality-based accuracy
-      const auto bulletOffset = self.bulletSpawnOffset();
-      const float baseAimCone = 
-        botDifficulty == DIFFICULTY::EASY
-          ? constants::ai::aimConeEasy
-          : constants::ai::aimConeDefault;
-
-      // Personality affects aim accuracy - higher prediction weight = better aim
-      const float aimCone = mPersonality.getModifiedAimCone(baseAimCone);
-
-      const bool willBulletHit = std::abs(dirToOpponentRelative) <= plane::pitchStep * aimCone;
-      const bool canHitInstantly = opponent.isHit(
-        self.x() + bulletOffset.x,
-        self.y() + bulletOffset.y ) && botDifficulty > DIFFICULTY::EASY;
-
-      if ( willBulletHit == true || canHitInstantly == true )
+      // Use enhanced shooting logic with movement prediction
+      if (shouldShootWithPrediction(self, opponent, pos, dirToOpponentRelative, botDifficulty, mPersonality, mPatternTracker))
       {
-        if ( opponent.hasJumped() == false || botDifficulty > DIFFICULTY::EASY )
-          actions.push_back(AiAction::Shoot);
+        actions.push_back(AiAction::Shoot);
       }
 
       // Set interest to opponent's current position (normal pursuit behavior)
@@ -966,27 +1017,10 @@ AiStatePlane::update(
         const auto dirToTargetRelative = get_angle_relative(
           self.dir(), dirToTargetAbsolute );
 
-        const auto bulletOffset = self.bulletSpawnOffset();
-
-        const float baseAimCone =
-          botDifficulty == DIFFICULTY::EASY
-            ? constants::ai::aimConeEasy
-            : constants::ai::aimConeDefault;
-
-        const float aimCone = mPersonality.getModifiedAimCone(baseAimCone);
-
-        const bool canHitInstantly = opponent.isHit(
-          self.x() + bulletOffset.x,
-          self.y() + bulletOffset.y ) &&
-            botDifficulty > DIFFICULTY::EASY;
-
-        const bool willBulletHit =
-          std::abs(dirToTargetRelative) <= plane::pitchStep * aimCone;
-
-        if ( willBulletHit == true || canHitInstantly == true )
+        // Use enhanced shooting logic with movement prediction
+        if (shouldShootWithPrediction(self, opponent, pos, dirToTargetRelative, botDifficulty, mPersonality, mPatternTracker))
         {
-          if ( opponent.hasJumped() == false || botDifficulty > DIFFICULTY::EASY )
-            actions.push_back(AiAction::Shoot);
+          actions.push_back(AiAction::Shoot);
         }
 
         const size_t dirIndex = std::round(dirToTargetAbsolute / plane::pitchStep);
